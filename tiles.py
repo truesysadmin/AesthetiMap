@@ -30,7 +30,7 @@ from shapely.geometry import LineString, Polygon, box, shape
 CACHE_DIR = Path(os.environ.get("CACHE_DIR", "cache"))
 TILES_URL = os.environ.get("TILES_URL", "https://tiles.openfreemap.org/planet")
 TILES_FILE = os.environ.get("TILES_FILE", "")
-HTTP_USER_AGENT = os.environ.get("HTTP_USER_AGENT", "map-poster-service/1.0")
+HTTP_USER_AGENT = os.environ.get("HTTP_USER_AGENT", "AesthetiMap/1.0")
 MAX_TILES = 200
 # Coarser tiles are several times smaller, so more of them fit into the byte limit.
 MAX_COARSE_TILES = 500

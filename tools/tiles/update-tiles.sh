@@ -7,7 +7,7 @@ set -euo pipefail
 STACK_DIR=${STACK_DIR:-/opt/services/maptoposter}
 TILES_DIR=${TILES_DIR:-$STACK_DIR/tiles}
 BASE=${TILES_SOURCE:-https://btrfs.openfreemap.com}
-UA=${HTTP_USER_AGENT:-map-poster-service/1.0}
+UA=${HTTP_USER_AGENT:-AesthetiMap/1.0}
 MIN_FREE_GB=${MIN_FREE_GB:-20}
 
 log() { echo "update-tiles: $*"; }

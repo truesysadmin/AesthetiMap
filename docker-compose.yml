@@ -14,6 +14,7 @@ services:
       - TILES_FILE=/app/tiles/planet.pmtiles
       - TILES_HEALTH_URL=http://tiles:8080/planet.json
       - PUBLIC_TILES_URL=${PUBLIC_BASE_URL:-https://aesthetimap.rastiegaiev.com}/tiles/planet.json
+      - HTTP_USER_AGENT=AesthetiMap/1.0 (+${PUBLIC_BASE_URL:-https://aesthetimap.rastiegaiev.com})
     volumes:
       - ./cache:/app/cache
       - ./posters:/app/posters
