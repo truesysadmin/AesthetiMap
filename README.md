@@ -48,6 +48,9 @@ Set these environment variables on the backend service in the compose file:
 | `JOB_TIMEOUT_SECONDS` | `600` | Generation job timeout in seconds. |
 | `STUCK_GRACE_SECONDS` | `300` | Extra time after a timeout before a stuck process exits and Docker restarts it. |
 | `TILES_URL` | `https://tiles.openfreemap.org/planet` | OpenMapTiles-schema TileJSON endpoint. |
+| `TILES_FILE` | Empty (disabled) | Local PMTiles v3 archive for rendering. |
+| `TILES_HEALTH_URL` | Empty (disabled) | TileJSON health probe; gates the public preview URL. |
+| `PUBLIC_BASE_URL` | `https://aesthetimap.rastiegaiev.com` | Public origin used by compose for self-hosted tile URLs. |
 | `PUBLIC_TILES_URL` | Value of `TILES_URL` | Browser-accessible TileJSON endpoint for the live preview. |
 | `HTTP_USER_AGENT` | `map-poster-service/1.0` | Identifying User-Agent sent to map services. |
 
@@ -78,6 +81,25 @@ Map geometry comes from OpenMapTiles-schema vector tiles, supplied by [OpenFreeM
 Provider terms are hard limits: at most four concurrent requests, 1,000 tile requests and 45 MB per user job. The renderer targets at most 200 tiles and lowers zoom if a tile set exceeds 30 MB. Individual tiles are limited to 8 MB. These limits apply to server rendering during user jobs; the renderer does not prefetch or refresh data in the background. The browser preview also loads vector tiles as the map is framed.
 
 For self-hosting, set `TILES_URL` to any TileJSON server using the OpenMapTiles schema, for example `go-pmtiles serve`. HTTPS tile templates are required unless the TileJSON endpoint itself uses HTTP. Preserve the generated attribution: “© OpenMapTiles © OpenStreetMap contributors · aesthetimap.rastiegaiev.com”.
+
+## Self-hosted tiles
+
+Production compose reads `tiles/planet.pmtiles` directly and serves browser tiles through `/tiles/`.
+`tools/tiles/update-tiles.sh` downloads the OpenFreeMap planet monthly and replaces the archive by atomic rename.
+Allow about 88 GB of disk space, plus the same again during an update. Install the updater and timer:
+
+```bash
+sudo install -m 755 tools/tiles/update-tiles.sh /usr/local/sbin/maptoposter-update-tiles
+sudo install -m 644 tools/tiles/maptoposter-tiles.service tools/tiles/maptoposter-tiles.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now maptoposter-tiles.timer
+```
+
+Check the stack path in the service unit before enabling it. Rendering falls back to `TILES_URL`
+when the archive is missing or unusable. The preview uses `PUBLIC_TILES_URL` only when
+`TILES_HEALTH_URL` returns healthy TileJSON (checked for up to two seconds, cached for 60 seconds);
+otherwise it uses `TILES_URL`. Without a health URL, the public URL override works as before.
+Local development needs no archive or tile server.
 
 ## Live preview
 

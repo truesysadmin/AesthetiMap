@@ -11,9 +11,13 @@ services:
       - MAX_CLEANUP_DAYS=7
       - MAX_CLEANUP_MB=1024
       - CLEANUP_INTERVAL_HOURS=6
+      - TILES_FILE=/app/tiles/planet.pmtiles
+      - TILES_HEALTH_URL=http://tiles:8080/planet.json
+      - PUBLIC_TILES_URL=${PUBLIC_BASE_URL:-https://aesthetimap.rastiegaiev.com}/tiles/planet.json
     volumes:
       - ./cache:/app/cache
       - ./posters:/app/posters
+      - ./tiles:/app/tiles:ro
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
@@ -30,6 +34,30 @@ services:
         limits:
           cpus: '4.0'
           memory: '8192M'
+
+  tiles:
+    image: protomaps/go-pmtiles:v1.31.2@sha256:06574f01f55a78f78f887bc7ebf729a5c093c0d6e17d9876300cfcb0758b59d3
+    command: ["serve", "/data", "--public-url=${PUBLIC_BASE_URL:-https://aesthetimap.rastiegaiev.com}/tiles", "--cache-size=256"]
+    volumes:
+      - ./tiles:/data:ro
+    user: "1001:1001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    expose: ["8080"]
+    networks:
+      - internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: '512M'
 
   frontend:
     build:

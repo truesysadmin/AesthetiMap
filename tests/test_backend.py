@@ -271,6 +271,7 @@ def test_cancelled_task_logs_worker_errors(monkeypatch, caplog, exception):
 
 
 def test_config(monkeypatch):
+    monkeypatch.delenv("TILES_HEALTH_URL", raising=False)
     client = TestClient(backend.app)
     monkeypatch.delenv("PUBLIC_TILES_URL", raising=False)
     assert client.get("/api/config").json() == {"tiles_url": backend.tiles.TILES_URL, "max_span": backend.MAX_SPAN_M}
@@ -476,3 +477,78 @@ def test_cleanup_skips_dotfiles_and_continues_after_unreadable(monkeypatch):
     backend.cleanup_files()
     assert hidden.exists()
     assert not ordinary.exists()
+
+
+@pytest.mark.parametrize('status,payload,healthy', [
+    (200, {'tiles': []}, True), (503, {'tiles': []}, False), (200, {}, False),
+    (200, {'tiles': 'bad'}, False), (200, [], False),
+])
+def test_config_tiles_health(monkeypatch, status, payload, healthy):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(backend, '_tiles_health_cache', {})
+    monkeypatch.setenv('TILES_HEALTH_URL', 'http://tiles:8080/planet.json')
+    monkeypatch.setenv('PUBLIC_TILES_URL', 'https://example.test/tiles/planet.json')
+    response = MagicMock(status_code=status)
+    response.__enter__.return_value = response
+    response.json.return_value = payload
+    get = MagicMock(return_value=response)
+    monkeypatch.setattr(backend.tiles.requests, 'get', get)
+    clock = [100.0]
+    monkeypatch.setattr(backend.time, 'monotonic', lambda: clock[0])
+    expected = 'https://example.test/tiles/planet.json' if healthy else backend.tiles.TILES_URL
+    assert backend.get_config()['tiles_url'] == expected
+    clock[0] += 59
+    assert backend.get_config()['tiles_url'] == expected
+    assert get.call_count == 1
+    clock[0] += 2
+    assert backend.get_config()['tiles_url'] == expected
+    assert get.call_count == 2
+    assert get.call_args.kwargs['timeout'] == 2
+
+
+def test_config_tiles_health_timeout(monkeypatch):
+    import requests
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(backend, '_tiles_health_cache', {})
+    monkeypatch.setenv('TILES_HEALTH_URL', 'http://tiles:8080/timeout.json')
+    monkeypatch.setenv('PUBLIC_TILES_URL', 'https://example.test/tiles/planet.json')
+    get = Mock(side_effect=requests.Timeout())
+    monkeypatch.setattr(backend.tiles.requests, 'get', get)
+    assert backend.get_config()['tiles_url'] == backend.tiles.TILES_URL
+    assert backend.get_config()['tiles_url'] == backend.tiles.TILES_URL
+    assert get.call_count == 1
+
+
+def test_config_hanging_health_does_not_block(monkeypatch):
+    import threading
+    import time
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(backend, '_tiles_health_cache', {})
+    monkeypatch.setenv('TILES_HEALTH_URL', 'http://tiles:8080/hanging.json')
+    release = threading.Event()
+    finished = threading.Event()
+
+    def hang(*args, **kwargs):
+        release.wait(10)
+        finished.set()
+        raise backend.tiles.requests.Timeout()
+
+    get = Mock(side_effect=hang)
+    monkeypatch.setattr(backend.tiles.requests, 'get', get)
+    started = time.monotonic()
+    try:
+        assert backend.get_config()['tiles_url'] == backend.tiles.TILES_URL
+        assert time.monotonic() - started < 2.5
+        assert get.call_count == 1
+        cached = time.monotonic()
+        assert backend.get_config()['tiles_url'] == backend.tiles.TILES_URL
+        assert time.monotonic() - cached < 0.5
+        assert get.call_count == 1
+    finally:
+        ready = backend._tiles_health_pending['http://tiles:8080/hanging.json']
+        release.set()
+        assert finished.wait(2)
+        assert ready.wait(2)

@@ -1,12 +1,17 @@
 """User-job-only OpenMapTiles retrieval and local metric geometry conversion."""
+import gzip
 import hashlib
+import io
 import json
+import logging
 import math
+import mmap
 import os
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -17,11 +22,14 @@ import mapbox_vector_tile
 import numpy as np
 import requests
 import shapely
+from pmtiles.reader import Reader
+from pmtiles.tile import Compression, TileType
 from pyproj import CRS, Transformer
 from shapely.geometry import LineString, Polygon, box, shape
 
 CACHE_DIR = Path(os.environ.get("CACHE_DIR", "cache"))
 TILES_URL = os.environ.get("TILES_URL", "https://tiles.openfreemap.org/planet")
+TILES_FILE = os.environ.get("TILES_FILE", "")
 HTTP_USER_AGENT = os.environ.get("HTTP_USER_AGENT", "map-poster-service/1.0")
 MAX_TILES = 200
 # Coarser tiles are several times smaller, so more of them fit into the byte limit.
@@ -53,6 +61,92 @@ class NoMapData(ValueError):
 
 class _TooMuchData(Exception):
     """Retry this job at a coarser zoom."""
+
+
+class _ArchiveUnavailable(Exception):
+    """Restart the job using HTTP."""
+
+
+_archive_lock = threading.Lock()
+_archive = None
+_fallback_logged = float("-inf")
+
+
+def _log_archive_fallback():
+    global _fallback_logged
+    now = time.monotonic()
+    if now - _fallback_logged >= 60:
+        logging.getLogger("aesthetimap").warning("Local tile archive unavailable; using HTTP tiles")
+        _fallback_logged = now
+
+
+class _Archive:
+    def __init__(self, path):
+        self.file = open(path, "rb")
+        self.mapping = None
+        try:
+            # Own the mapping (pmtiles' MmapSource cannot be closed) so a replaced archive is released.
+            mapping = self.mapping = mmap.mmap(self.file.fileno(), 0, access=mmap.ACCESS_READ)
+            self.reader = Reader(lambda offset, length: mapping[offset:offset + length])
+            self.header = self.reader.header()
+            if (self.header["tile_type"] != TileType.MVT or self.header["max_zoom"] < 8
+                    or self.header["tile_compression"] not in (Compression.NONE, Compression.GZIP)):
+                raise ValueError("Unsupported tile archive")
+            stat = os.fstat(self.file.fileno())
+            self.identity = (path, stat.st_ino, stat.st_mtime_ns)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        if self.mapping is not None:
+            self.mapping.close()
+        self.file.close()
+
+    def download(self, coordinates, callback, cancel, budget):
+        if len(coordinates) > 1000:
+            raise MapDataUnavailable("Too many tiles")
+        results = []
+        step = max(1, math.ceil(len(coordinates) / 10))
+        for completed, tile in enumerate(coordinates, 1):
+            check_cancel(cancel)
+            z, x, y = tile
+            try:
+                data = self.reader.get(z, x % (2 ** z), y) or b""
+                if self.header["tile_compression"] == Compression.GZIP and data:
+                    with gzip.GzipFile(fileobj=io.BytesIO(data)) as compressed:
+                        data = compressed.read(MAX_TILE_BYTES + 1)
+            except Exception as exc:
+                raise _ArchiveUnavailable() from exc
+            check_cancel(cancel)
+            if len(data) > MAX_TILE_BYTES:
+                raise MapDataUnavailable("Tile too large")
+            budget.add(len(data))
+            results.append((tile, data))
+            if callback and (completed % step == 0 or completed == len(coordinates)):
+                callback(f"Downloading map tiles ({completed}/{len(coordinates)})...", 10 + int(35 * completed / len(coordinates)))
+        return results
+
+
+@contextmanager
+def _open_archive():
+    global _archive
+    # Keep a reader alive across jobs, and serialize use with replacement/close.
+    with _archive_lock:
+        try:
+            stat = os.stat(TILES_FILE)
+            identity = (TILES_FILE, stat.st_ino, stat.st_mtime_ns)
+            if _archive is not None and _archive.identity != identity:
+                _archive.close()
+                _archive = None
+            if _archive is None:
+                _archive = _Archive(TILES_FILE)
+        except Exception:
+            if _archive is not None:
+                _archive.close()
+                _archive = None
+            _log_archive_fallback()
+        yield _archive
 
 
 def check_cancel(cancel=None):
@@ -367,10 +461,11 @@ def _decode_layers(layers, data, template, tile, transformer, show_buildings):
     try:
         decoded = mapbox_vector_tile.decode(data, default_options={"y_coord_down": True})
     except Exception as exc:
-        try:
-            tile_path(template, tile).unlink()
-        except OSError:
-            pass
+        if not template.startswith("pmtiles:"):
+            try:
+                tile_path(template, tile).unlink()
+            except OSError:
+                pass
         raise MapDataUnavailable("Invalid map tile") from exc
     for name, layer in decoded.items():
         geometries, destinations, shadows = [], [], []
@@ -394,7 +489,19 @@ def _decode_layers(layers, data, template, tile, transformer, show_buildings):
 
 
 def load_layers(point, half_width_m, half_height_m, callback=None, cancel=None, show_buildings=False):
-    info = get_tilejson(cancel)
+    check_cancel(cancel)
+    if TILES_FILE:
+        with _open_archive() as archive:
+            if archive is not None:
+                try:
+                    return _load_layers(point, half_width_m, half_height_m, callback, cancel, show_buildings, archive)
+                except _ArchiveUnavailable:
+                    _log_archive_fallback()
+    return _load_layers(point, half_width_m, half_height_m, callback, cancel, show_buildings)
+
+
+def _load_layers(point, half_width_m, half_height_m, callback, cancel, show_buildings, archive=None):
+    info = {"tiles": ["pmtiles:" + TILES_FILE], "maxzoom": archive.header["max_zoom"]} if archive else get_tilejson(cancel)
     template = info["tiles"][0]
     bbox = bounding_box(point, half_width_m, half_height_m)
     zoom = choose_zoom(bbox, info.get("maxzoom", 14))
@@ -412,7 +519,9 @@ def load_layers(point, half_width_m, half_height_m, callback=None, cancel=None, 
         try:
             # The soft byte limit applies to each selected set, including cache hits.
             budget.bytes = budget.missing = 0
-            downloaded = download_tiles(template, tile_range(bbox, zoom), report, cancel, budget)
+            coordinates = tile_range(bbox, zoom)
+            downloaded = (archive.download(coordinates, report, cancel, budget) if archive else
+                          download_tiles(template, coordinates, report, cancel, budget))
             break
         except _TooMuchData as exc:
             if zoom == 8:

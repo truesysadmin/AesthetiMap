@@ -1,0 +1,10 @@
+[Unit]
+Description=Monthly AesthetiMap planet tiles update
+
+[Timer]
+OnCalendar=*-*-03 04:00:00 UTC
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

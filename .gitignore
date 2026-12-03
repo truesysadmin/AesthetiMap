@@ -41,3 +41,4 @@ posters/
 *.db
 node_modules/
 frontend/dist/
+/tiles/

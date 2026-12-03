@@ -433,3 +433,125 @@ def test_bounding_box_covers_rectangle(lat, lon):
             plon = lon + (plon - lon + 180) % 360 - 180
             assert west <= plon <= east and south <= plat <= north
     assert Geod(ellps='WGS84').inv(west, lat, east, lat)[2] < 2 * 10000 * 1.1
+
+
+def write_archive(path, data=None, compression=None, tile_type=None, coordinates=None):
+    import gzip
+    from pmtiles.tile import Compression, TileType, zxy_to_tileid
+    from pmtiles.writer import write
+
+    compression = Compression.GZIP if compression is None else compression
+    data = road_tile() if data is None else data
+    with write(str(path)) as writer:
+        for coordinate in coordinates or [(14, 8192, 8192)]:
+            writer.write_tile(zxy_to_tileid(*coordinate), gzip.compress(data) if compression == Compression.GZIP else data)
+        writer.finalize({'tile_type': tile_type or TileType.MVT, 'tile_compression': compression}, {})
+
+
+@pytest.fixture
+def local_archive(monkeypatch, tmp_path):
+    path = tmp_path / 'planet.pmtiles'
+    monkeypatch.setattr(tiles, 'TILES_FILE', str(path))
+    monkeypatch.setattr(tiles, '_archive', None)
+    yield path
+    if tiles._archive is not None:
+        tiles._archive.close()
+        tiles._archive = None
+
+
+@pytest.mark.parametrize('compression', [1, 2])
+def test_local_archive_no_http_or_disk_cache(monkeypatch, local_archive, compression):
+    from pmtiles.tile import Compression
+
+    write_archive(local_archive, compression=Compression(compression))
+    get = serve(monkeypatch, [])
+    monkeypatch.setattr(tiles, 'tile_range', lambda *a: [(14, 8192, 8192), (14, 8193, 8192)])
+    assert tiles.load_layers((0, 0), 2000, 2000).roads['residential']
+    get.assert_not_called()
+    assert not (Path(tiles.CACHE_DIR) / 'tiles').exists()
+
+
+@pytest.mark.parametrize('kind', ['missing', 'invalid', 'compression', 'type', 'zoom', 'gzip', 'directory'])
+def test_local_archive_falls_back_whole_job(monkeypatch, local_archive, kind, caplog):
+    from pmtiles.tile import Compression, TileType
+
+    if kind == 'invalid':
+        local_archive.write_bytes(b'not pmtiles')
+    elif kind != 'missing':
+        write_archive(local_archive, compression=Compression.BROTLI if kind == 'compression' else Compression.GZIP,
+                      tile_type=TileType.PNG if kind == 'type' else TileType.MVT,
+                      coordinates=[(7, 64, 64)] if kind == 'zoom' else None)
+        if kind in ('gzip', 'directory'):
+            data = bytearray(local_archive.read_bytes())
+            data[-1 if kind == 'gzip' else 127] ^= 255
+            local_archive.write_bytes(data)
+    monkeypatch.setattr(tiles, '_fallback_logged', float('-inf'))
+    get_info = Mock(return_value={'tiles': [TEMPLATE]})
+    monkeypatch.setattr(tiles, 'get_tilejson', get_info)
+    monkeypatch.setattr(tiles, 'download_tiles', lambda *a: [((14, 8192, 8192), road_tile())])
+    for _ in range(2):
+        assert tiles.load_layers((0, 0), 2000, 2000).roads['residential']
+    assert get_info.call_count == 2
+    records = [record for record in caplog.records if 'Local tile archive' in record.message]
+    assert len(records) == 1 and not records[0].exc_info
+
+
+def test_local_archive_replaced_by_rename(monkeypatch, local_archive):
+    write_archive(local_archive)
+    assert tiles.load_layers((0, 0), 2000, 2000).roads['residential']
+    old = tiles._archive
+    replacement = local_archive.with_suffix('.new')
+    data = encode({'transportation': [(LineString([(0, 2048), (4096, 2048)]), {'class': 'motorway'})]})
+    write_archive(replacement, data)
+    replacement.replace(local_archive)
+    layers = tiles.load_layers((0, 0), 2000, 2000)
+    assert layers.roads['motorway'] and not layers.roads['residential']
+    assert old.mapping.closed and old.file.closed
+    current = tiles._archive
+    tiles.load_layers((0, 0), 2000, 2000)
+    assert tiles._archive is current
+
+
+def test_local_budget_zoom_and_maxzoom(monkeypatch, local_archive):
+    write_archive(local_archive, coordinates=[(z, 2 ** (z - 1), 2 ** (z - 1)) for z in (8, 9, 10)])
+    monkeypatch.setattr(tiles, 'MAX_BYTES', len(road_tile()))
+    zooms = []
+
+    def coordinates(bbox, zoom):
+        zooms.append(zoom)
+        tile = (zoom, 2 ** (zoom - 1), 2 ** (zoom - 1))
+        return [tile] * (2 if zoom > 8 else 1)
+
+    monkeypatch.setattr(tiles, 'tile_range', coordinates)
+    assert tiles.load_layers((0, 0), 100000, 100000).roads['residential']
+    assert zooms == [10, 10, 9, 8]
+    monkeypatch.setattr(tiles, 'MAX_BYTES', 1)
+    with pytest.raises(tiles.MapDataUnavailable, match='job limit'):
+        tiles.load_layers((0, 0), 100000, 100000)
+
+
+def test_local_cancel_and_wrapped_x(monkeypatch, local_archive):
+    write_archive(local_archive, coordinates=[(14, 0, 8192)])
+    with tiles._open_archive() as archive:
+        budget = tiles._Budget()
+        assert archive.download([(14, 16384, 8192)], None, None, budget)[0][1] == road_tile()
+        assert budget.bytes == len(road_tile()) and budget.transferred == 0
+        cancel = threading.Event()
+        with pytest.raises(tiles.GenerationCancelled):
+            archive.download([(14, 0, 8192)] * 2, lambda *a: cancel.set(), cancel.is_set, tiles._Budget())
+    with pytest.raises(tiles.GenerationCancelled):
+        tiles.load_layers((0, 0), 2000, 2000, cancel=lambda: True)
+
+
+def test_local_invalid_tile_does_not_touch_cache(monkeypatch, local_archive):
+    write_archive(local_archive, b'corrupt')
+    monkeypatch.setattr(tiles, 'tile_path', Mock(side_effect=AssertionError('Local tile touched cache')))
+    with pytest.raises(tiles.MapDataUnavailable, match='Invalid map tile'):
+        tiles.load_layers((0, 0), 2000, 2000)
+
+
+def test_local_tile_size_limit(monkeypatch, local_archive):
+    write_archive(local_archive)
+    monkeypatch.setattr(tiles, 'MAX_TILE_BYTES', 1)
+    with pytest.raises(tiles.MapDataUnavailable, match='too large'):
+        tiles.load_layers((0, 0), 2000, 2000)

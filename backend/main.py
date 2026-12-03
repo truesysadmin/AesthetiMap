@@ -354,9 +354,50 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AesthetiMap API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+_tiles_health_lock = threading.Lock()
+_tiles_health_cache = {}
+_tiles_health_pending = {}
+
+
+def _tiles_healthy(url):
+    def probe():
+        healthy = False
+        try:
+            with tiles.requests.get(url, timeout=2) as response:
+                healthy = response.status_code == 200 and isinstance(response.json().get("tiles"), list)
+        except (tiles.requests.RequestException, ValueError, AttributeError):
+            pass
+        finally:
+            with _tiles_health_lock:
+                _tiles_health_cache[url] = (time.monotonic() + 60, healthy)
+                _tiles_health_pending.pop(url, None)
+                ready.set()
+
+    with _tiles_health_lock:
+        expires, healthy = _tiles_health_cache.get(url, (0, False))
+        if time.monotonic() < expires:
+            return healthy
+        ready = _tiles_health_pending.get(url)
+        if ready is None:
+            ready = threading.Event()
+            _tiles_health_pending[url] = ready
+            threading.Thread(target=probe, daemon=True, name="tiles-health").start()
+    # Bound the endpoint even if DNS or a trickling response outlasts requests' timeout.
+    ready.wait(2)
+    with _tiles_health_lock:
+        if not ready.is_set():
+            _tiles_health_cache[url] = (time.monotonic() + 60, False)
+            return False
+        return _tiles_health_cache[url][1]
+
+
 @app.get("/api/config")
 def get_config():
-    return {"tiles_url": os.getenv("PUBLIC_TILES_URL", tiles.TILES_URL), "max_span": MAX_SPAN_M}
+    health_url = os.getenv("TILES_HEALTH_URL")
+    public_url = os.getenv("PUBLIC_TILES_URL", tiles.TILES_URL)
+    if health_url and not _tiles_healthy(health_url):
+        public_url = tiles.TILES_URL
+    return {"tiles_url": public_url, "max_span": MAX_SPAN_M}
 
 
 @app.get("/api/themes")
