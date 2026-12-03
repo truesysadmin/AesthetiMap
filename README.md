@@ -52,7 +52,7 @@ Set these environment variables on the backend service in the compose file:
 | `TILES_HEALTH_URL` | Empty (disabled) | TileJSON health probe; gates the public preview URL. |
 | `PUBLIC_BASE_URL` | `https://aesthetimap.rastiegaiev.com` | Public origin used by compose for self-hosted tile URLs. |
 | `PUBLIC_TILES_URL` | Value of `TILES_URL` | Browser-accessible TileJSON endpoint for the live preview. |
-| `HTTP_USER_AGENT` | `map-poster-service/1.0` | Identifying User-Agent sent to map services. |
+| `HTTP_USER_AGENT` | `AesthetiMap/1.0` (compose adds the site URL) | Identifying User-Agent sent to map services. |
 
 ## Checks
 

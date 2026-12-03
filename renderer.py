@@ -48,7 +48,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 NoMapData = tiles.NoMapData
 
-HTTP_USER_AGENT = os.environ.get("HTTP_USER_AGENT", "map-poster-service/1.0")
+HTTP_USER_AGENT = os.environ.get("HTTP_USER_AGENT", "AesthetiMap/1.0")
 
 
 class CacheError(Exception):
