@@ -1,0 +1,14 @@
+[Unit]
+Description=Update AesthetiMap planet tiles from OpenFreeMap
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=usx
+Group=usx
+Environment=STACK_DIR=/opt/services/maptoposter
+ExecStart=/usr/local/sbin/maptoposter-update-tiles
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h
