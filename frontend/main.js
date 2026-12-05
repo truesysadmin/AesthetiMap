@@ -6,6 +6,7 @@ import '@fontsource/instrument-sans/600.css';
 import '@fontsource/ibm-plex-mono/400.css';
 import { svgNode } from './theme-thumbnail.js';
 import { parseCoordinate } from './preview-math.js';
+import { validationFields, responseFieldErrors, validateFields } from './validation.js';
 import { decodeMarkers, encodeMarkers } from './markers.js';
 import { createMarksPanel } from './marks-panel.js';
 
@@ -25,12 +26,33 @@ async function httpError(response) {
   if (response.status === 503) {
     const body = await response.json().catch(() => ({}));
     if (typeof body?.detail === 'string') message = body.detail;
-  } else if (response.status === 422) message = 'Please check the form values.';
-  else if (response.status === 429) message = 'Too many requests. Please wait a minute.';
+  } else if (response.status === 422) {
+    const fields = responseFieldErrors(await response.json().catch(() => ({})));
+    return Object.assign(new Error(Object.keys(fields).length ? 'Please fix the highlighted fields.' : 'Please check the form values.'), { fields });
+  } else if (response.status === 429) message = 'Too many requests. Please wait a minute.';
   return new Error(message);
 }
 
 async function init() {
+  function clearFieldError(field) {
+    const input = $(field), id = `${field}-error`;
+    $(id)?.remove(); input.removeAttribute('aria-invalid');
+    const described = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(value => value && value !== id);
+    if (described.length) input.setAttribute('aria-describedby', described.join(' '));
+    else input.removeAttribute('aria-describedby');
+  }
+  function showFieldErrors(fields) {
+    for (const [field, message] of Object.entries(fields)) {
+      clearFieldError(field);
+      const input = $(field), error = document.createElement('small');
+      error.id = `${field}-error`; error.className = 'field-error'; error.textContent = message;
+      input.after(error); input.setAttribute('aria-invalid', 'true');
+      input.setAttribute('aria-describedby', [input.getAttribute('aria-describedby'), error.id].filter(Boolean).join(' '));
+    }
+    if (Object.keys(fields).length) { $(Object.keys(fields)[0]).focus(); $('panel-error').textContent = 'Please fix the highlighted fields.'; }
+  }
+  // Run field validation before the browser's remaining required and step checks.
+  $('generate-form').noValidate = true;
   const params = new URLSearchParams(location.search);
   let state = { ...defaults, colors: fallbackColors };
   state.markers = decodeMarkers(params.get('markers'), params.get('show_heart'));
@@ -209,6 +231,7 @@ async function init() {
     state = { ...state, markers, connect }; edit(); preview?.update({ ...state });
   }, onSelect(index) { preview?.setSelected(index); } });
   $('generate-form').addEventListener('input', event => {
+    if (validationFields.includes(event.target.id)) clearFieldError(event.target.id);
     if (event.target.closest('.marks-group')) return;
     if (event.target.name === 'theme-choice') $('theme').value = event.target.value;
     if (event.target.name === 'format-choice') $('format').value = event.target.value;
@@ -255,12 +278,19 @@ async function init() {
   });
 
   const list = $('autocomplete-list');
-  const closeList = () => { list.classList.add('hidden'); $('city').setAttribute('aria-expanded', 'false'); };
+  let activeOption = -1, optionId = 0;
+  const closeList = () => {
+    list.classList.add('hidden'); $('city').setAttribute('aria-expanded', 'false'); $('city').removeAttribute('aria-activedescendant');
+    activeOption = -1;
+    for (const item of list.children) item.setAttribute('aria-selected', 'false');
+  };
   function choose(place) {
     $('city').value = String(place.name).slice(0, 80);
     $('country').value = String(place.country || '').slice(0, 80);
     $('latitude').value = place.latitude; $('longitude').value = place.longitude;
     autocompleteCoordinates.latitude = true; autocompleteCoordinates.longitude = true;
+    for (const field of ['city', 'country', 'latitude', 'longitude']) clearFieldError(field);
+    clearTimeout(searchTimer); searchController?.abort();
     clearTimeout(editingTimer); edit(); closeList(); update(true);
   }
   async function geocode(query, signal) {
@@ -273,14 +303,15 @@ async function init() {
     const query = $('city').value;
     if (query.length < 2) return;
     searchTimer = setTimeout(async () => {
-      searchController = new AbortController();
+      const controller = new AbortController(); searchController = controller;
       try {
-        const places = await geocode(query, searchController.signal);
-        if ($('city').value !== query) return;
+        const places = await geocode(query, controller.signal);
+        if ($('city').value !== query || controller.signal.aborted || document.activeElement !== $('city')) return;
         list.replaceChildren();
         for (const place of places) {
-          const item = document.createElement('button');
-          item.type = 'button'; item.className = 'autocomplete-item';
+          const item = document.createElement('div');
+          item.id = `city-option-${++optionId}`; item.className = 'autocomplete-item';
+          item.setAttribute('aria-selected', 'false');
           item.setAttribute('role', 'option');
           item.textContent = `${place.name}${place.admin1 ? `, ${place.admin1}` : ''} (${place.country || ''})`;
           item.addEventListener('click', () => choose(place));
@@ -292,16 +323,21 @@ async function init() {
     }, 300);
   });
   $('city').addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeList();
-    if (event.key === 'ArrowDown' && !list.classList.contains('hidden')) { event.preventDefault(); list.firstElementChild?.focus(); }
-  });
-  list.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { closeList(); $('city').focus(); }
+    if (event.key === 'Escape') { event.preventDefault(); clearTimeout(searchTimer); searchController?.abort(); closeList(); }
+    if (list.classList.contains('hidden')) return;
+    if (event.key === 'Enter' && activeOption >= 0) { event.preventDefault(); list.children[activeOption].click(); }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      (event.key === 'ArrowDown' ? document.activeElement.nextElementSibling : document.activeElement.previousElementSibling)?.focus();
+      activeOption = activeOption < 0 ? (event.key === 'ArrowDown' ? 0 : list.children.length - 1)
+        : (activeOption + (event.key === 'ArrowDown' ? 1 : -1) + list.children.length) % list.children.length;
+      for (const [index, item] of [...list.children].entries()) item.setAttribute('aria-selected', String(index === activeOption));
+      const item = list.children[activeOption];
+      $('city').setAttribute('aria-activedescendant', item.id); item.scrollIntoView({ block: 'nearest' });
     }
   });
+  // Clicks anywhere in the list, its scrollbar included, keep focus in the input.
+  list.addEventListener('mousedown', event => event.preventDefault());
+  $('city').addEventListener('blur', () => { clearTimeout(searchTimer); searchController?.abort(); closeList(); });
   document.addEventListener('click', event => { if (!list.contains(event.target) && event.target !== $('city')) closeList(); });
   if (params.size && !params.get('latitude') && !params.get('longitude') && state.city) {
     const version = editVersion;
@@ -331,6 +367,15 @@ async function init() {
   $('generate-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (running) return;
+    clearTimeout(searchTimer); searchController?.abort(); closeList();
+    for (const field of validationFields) clearFieldError(field);
+    $('panel-error').textContent = '';
+    const fields = validateFields(Object.fromEntries(validationFields.map(field => [field, $(field).value])),
+      Object.fromEntries(['width', 'height'].map(field => [field, { min: $(field).min, max: $(field).max }])));
+    if (Object.keys(fields).length) { showFieldErrors(fields); return; }
+    const native = Object.fromEntries(validationFields.filter(field => !$(field).checkValidity()).map(field => [field, $(field).validationMessage]));
+    if (Object.keys(native).length) { showFieldErrors(native); return; }
+    if (!$('generate-form').reportValidity()) return;
     clearTimeout(editingTimer); update(); edit();
     const reqData = Object.fromEntries(Object.keys(defaults).filter(key => !['latitude', 'longitude'].includes(key)).map(key => [key, state[key]]));
     // Preserve the backend's support for coordinate strings and its error messages.
@@ -402,6 +447,7 @@ async function init() {
       } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
     } catch (error) {
       $('panel-error').textContent = error.message;
+      if (error.fields) showFieldErrors(error.fields);
       $('preview-status').textContent = '';
       $('action-bar').classList.add('hidden');
     } finally {

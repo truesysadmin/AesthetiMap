@@ -180,3 +180,80 @@ test('the loading bar shows while tiles load and hides when the map is idle', { 
   assert.ok(await alive(page), 'The renderer froze after a short pan');
   assert.equal(await bounded(page.locator('#map-loading').evaluate(element => element.classList.contains('active')), 5000, 'Reading loading state timed out'), false);
 });
+
+test('city combobox keeps input focus and supports keyboard, click and Tab', { timeout: 60000 }, async t => {
+  const page = await openPage(t);
+  await page.route('https://geocoding-api.open-meteo.com/**', route => route.fulfill({ json: { results: [
+    { name: 'Paris', country: 'France', latitude: 48.8566, longitude: 2.3522 },
+    { name: 'Paris', country: 'United States', latitude: 33.66, longitude: -95.55 },
+  ] } }));
+  const city = page.locator('#city'), options = page.locator('#autocomplete-list [role="option"]');
+  assert.equal(await city.getAttribute('role'), 'combobox');
+  assert.equal(await city.getAttribute('aria-expanded'), 'false');
+  await city.fill('Par'); await options.first().waitFor({ state: 'visible' });
+  await city.press('ArrowUp');
+  assert.equal(await city.getAttribute('aria-activedescendant'), await options.nth(1).getAttribute('id'));
+  await city.press('ArrowDown');
+  assert.equal(await options.first().getAttribute('aria-selected'), 'true');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'city');
+  await city.press('Enter');
+  assert.equal(await page.locator('#country').inputValue(), 'France');
+  assert.equal(await city.getAttribute('aria-activedescendant'), null);
+  assert.equal(await city.getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('#submit-btn').isEnabled(), true);
+  await city.fill('Par'); await options.first().waitFor({ state: 'visible' });
+  await city.press('ArrowDown'); await city.press('Escape');
+  assert.equal(await city.getAttribute('aria-activedescendant'), null);
+  assert.equal(await city.getAttribute('aria-expanded'), 'false');
+  await city.fill('Pari'); await options.first().waitFor({ state: 'visible' });
+  await options.nth(1).click();
+  assert.equal(await page.locator('#country').inputValue(), 'United States');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'city');
+  await city.fill('Paris '); await options.first().waitFor({ state: 'visible' });
+  assert.equal(await options.first().evaluate(el => el.tabIndex), -1);
+  await city.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'country');
+  assert.equal(await city.getAttribute('aria-expanded'), 'false');
+});
+
+test('field errors validate before sending and display backend 422 details', { timeout: 60000 }, async t => {
+  const page = await openPage(t);
+  let requests = 0;
+  await page.route('**/api/generate_map_stream', route => {
+    requests++;
+    return route.fulfill({ status: 422, json: { detail: [{ loc: ['body', 'city'], msg: 'Value error, Invalid city' }] } });
+  });
+  await page.locator('#latitude').fill('86'); await page.locator('#width').fill('41');
+  await page.locator('#submit-btn').click();
+  assert.equal(await page.locator('#latitude').getAttribute('aria-invalid'), 'true');
+  assert.equal(await page.locator('#latitude').getAttribute('aria-describedby'), 'latitude-error');
+  assert.equal(await page.locator('#width').getAttribute('aria-invalid'), 'true');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'latitude');
+  assert.equal(requests, 0);
+  await page.locator('#latitude').fill('50');
+  assert.equal(await page.locator('#latitude-error').count(), 0);
+  assert.equal(await page.locator('#latitude').getAttribute('aria-invalid'), null);
+  assert.equal(await page.locator('#latitude').getAttribute('aria-describedby'), null);
+  await page.locator('#width').fill('12'); await page.locator('#submit-btn').click();
+  await page.locator('#city-error').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#city-error').textContent(), 'Invalid city');
+  assert.equal(await page.locator('#panel-error').textContent(), 'Please fix the highlighted fields.');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'city');
+  assert.equal(requests, 1);
+  await page.locator('#city').fill('Kyiv');
+  assert.equal(await page.locator('#city-error').count(), 0);
+});
+
+test('narrow controls have 44px targets while desktop sizes stay unchanged', { timeout: 60000 }, async t => {
+  const page = await openPage(t);
+  const height = selector => page.locator(selector).first().evaluate(el => el.getBoundingClientRect().height);
+  assert.equal(await height('#span'), 20);
+  assert.equal(await height('.segment-option span'), 32);
+  await page.setViewportSize({ width: 959, height: 900 });
+  await page.locator('#add-mark').click(); await page.locator('#add-mark').click();
+  for (const selector of ['.check-option:not([hidden])', '.segment-option span', 'input[type="range"]', '#add-mark',
+    '.mark-remove', '.mark-center', '.mark-shapes button', '.mark-colors button', '.mark-colors input', '.attribution a']) {
+    const heights = await page.locator(selector).evaluateAll(elements => elements.map(el => el.getBoundingClientRect().height));
+    assert.ok(heights.length && heights.every(value => value >= 44), `${selector}: ${heights}`);
+  }
+});
