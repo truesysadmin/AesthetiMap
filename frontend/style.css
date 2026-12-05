@@ -215,3 +215,14 @@ input[type='range']::-moz-range-thumb { width: 14px; height: 14px; border: 2px s
 .mark-interactive:focus-visible .mark-focus { stroke-opacity: 1; }
 .mark-focus { fill: none; stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; stroke-opacity: 0; pointer-events: none; }
 .mark-selected .mark-focus { stroke-opacity: 1; }
+
+.field-error { display: block; color: var(--negative); font-size: 12px; overflow-wrap: anywhere; }
+input[aria-invalid='true'] { border-color: var(--negative); }
+@media (max-width: 959px) {
+  .check-option, .segment-option span { min-height: 44px; }
+  .check-option + .check-option { margin-top: -12px; }
+  .segment-option span { display: flex; align-items: center; justify-content: center; }
+  input[type='range'] { height: 44px; }
+  #add-mark, .mark-remove, .mark-center, .mark-shapes button, .mark-colors button, .mark-colors input { min-height: 44px; }
+  .attribution a { display: inline-flex; align-items: center; min-height: 44px; padding: 2px 0; }
+}
